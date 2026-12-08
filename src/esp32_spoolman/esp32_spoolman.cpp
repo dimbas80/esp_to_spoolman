@@ -88,6 +88,7 @@ static void clearPendingConfirm() {
   pendingPayload = "";
 }
 unsigned long lastSpoolmanFail = 0;
+unsigned long lastSpoolmanHealthFail = 0;  //v1.3.14: бэкофф health-пробы, отдельный от lastSpoolmanFail
 unsigned long lastMoonrakerFail = 0;
 bool prevSpoolmanOk = false;
 bool prevMoonrakerOk = false;
@@ -590,6 +591,7 @@ void setup() {
 
   if (WiFi.status() == WL_CONNECTED) {
     statusServer();
+    checkSpoolmanHealth();
     curent_filament_name(curentID);
   }
 
@@ -637,6 +639,7 @@ void loop() {
 
   if (T_SERVERS.ready() && WiFi.status() == WL_CONNECTED) {
     statusServer();
+    checkSpoolmanHealth();
     curent_filament_name(curentID);
     //D30: слоты MMU Gate — в том же цикле проверки серверов; свой 10-секундный период, потому
     //что это GET списка катушек (limit=1000), а цикл индикаторов — 3 с (см. T_SERVERS)
@@ -692,6 +695,7 @@ void loop() {
       //отказы HTTP/JSON (регрессия v1.3.10, P3-фикс v1.3.12)
       if (serialLine == "status") {
         statusServer();
+        checkSpoolmanHealth();
         curent_filament_name(curentID);
       } else if (serialLine.length()) {
         SetSpool(serialLine.toInt());
@@ -705,6 +709,7 @@ void loop() {
   if (fl_status == true) {
     fl_status = false;
     statusServer();
+    checkSpoolmanHealth();
     curent_filament_name(curentID);
   }
 }
@@ -840,8 +845,52 @@ void statusServer() {
   }
 }
 
+//v1.3.14: LED_SP = доступность Spoolman — лёгкий GET /api/v1/health (~30 байт), а не наличие
+//активной катушки. Раньше индикатор жил в curent_filament_name() и при ID=0 (spool_id null у
+//Moonraker) вообще не опрашивался — живой сервер выглядел «не подключён». Свой бэкофф
+//lastSpoolmanHealthFail: 404 несуществующей катушки не должен останавливать проверку доступности.
+//Вызывается ДО curent_filament_name(): она гардится на prevSpoolmanOk.
+void checkSpoolmanHealth() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastSpoolmanHealthFail < RETRY_DELAY) return;
+
+  HTTPClient http;
+  String url = "http://" + String(db[web::serverSpoolman]) + "/api/v1/health";
+  http.begin(url);
+  http.setTimeout(1500);
+  int code = http.GET();
+  http.end();
+
+  bool wasOk = prevSpoolmanOk;
+  if (code == 200) {
+    if (!prevSpoolmanOk) {
+      Serial.println("Сервер Spoolman доступен");
+      logger.println("Сервер Spoolman доступен");
+    }
+    LED_SP = true;
+    prevSpoolmanOk = true;
+  } else {
+    errorServer(String(code));
+    if (prevSpoolmanOk) {
+      Serial.println("Сервер Spoolman не доступен");
+      logger.println(sets::Logger::error() + "Сервер Spoolman не доступен");
+    }
+    LED_SP = false;
+    prevSpoolmanOk = false;
+    lastSpoolmanHealthFail = millis();
+    if (String(db[web::filament]) != "0") db[web::filament] = "0";  //имя при недоступном сервере гасим
+  }
+  if (wasOk != prevSpoolmanOk) sett.reload();  //LED_SP и имя меняют отображаемое
+}
+
 void curent_filament_name(int ID) {
   if (WiFi.status() != WL_CONNECTED) {
+    db[web::filament] = "0";
+    return;
+  }
+  //v1.3.14: имя запрашиваем только при живом сервере — доступность проверяет checkSpoolmanHealth(),
+  //дублирующий запрос при лежащем сервере не нужен
+  if (!prevSpoolmanOk) {
     db[web::filament] = "0";
     return;
   }
@@ -868,7 +917,8 @@ void curent_filament_name(int ID) {
 
   int httpResponseCode = http.GET();
   //P2 (1.3.9): успех — только 200; 404/500 раньше красили LED_SP в зелёный («Сервер Spoolman
-  //доступен») и скармливали парсеру тело ошибки
+  //доступен») и скармливали парсеру тело ошибки. С v1.3.14 LED_SP здесь не трогаем вовсе —
+  //он про доступность (checkSpoolmanHealth), а не про существование катушки ID.
   if (httpResponseCode == 200) {
     String payload = http.getString();
     http.end();
@@ -877,10 +927,11 @@ void curent_filament_name(int ID) {
     DeserializationError error = deserializeJson(doc, payload);
     if (error) {
       errorServer(error.f_str());
-      db[web::filament] = "0";
-      LED_SP = false;
       lastSpoolmanFail = millis();
-      sett.reload();
+      if (String(db[web::filament]) != "0") {
+        db[web::filament] = "0";
+        sett.reload();
+      }
       return;
     }
 
@@ -894,30 +945,16 @@ void curent_filament_name(int ID) {
       lastName = name;
       Serial.println("ID: " + String(ID) + ", Name: " + String(name));
       logger.println(sets::Logger::warn() + "ID: " + String(ID) + ", Name: " + String(name));
+      sett.reload();  //имя меняет отображаемое
     }
-
-    bool wasOk = prevSpoolmanOk;
-    if (!prevSpoolmanOk) {
-      Serial.println("Сервер Spoolman доступен");
-      logger.println("Сервер Spoolman доступен");
-    }
-    LED_SP = true;
-    prevSpoolmanOk = true;
-    //reload только при изменении отображаемого (имя или появление связи): P2 (1.3.9)
-    if (nameChanged || !wasOk) sett.reload();
   } else {
     http.end();
     errorServer(String(httpResponseCode));
-    db[web::filament] = "0";
-    bool wasOk = prevSpoolmanOk;
-    if (prevSpoolmanOk) {
-      Serial.println("Сервер Spoolman не доступен");
-      logger.println(sets::Logger::error() + "Сервер Spoolman не доступен");
-    }
-    LED_SP = false;
-    prevSpoolmanOk = false;
     lastSpoolmanFail = millis();
-    if (wasOk) sett.reload();  //LED_SP и имя погасли — страница должна перестроиться
+    if (String(db[web::filament]) != "0") {
+      db[web::filament] = "0";
+      sett.reload();
+    }
   }
 }
 

@@ -9,7 +9,7 @@
 #define ARDUINO_USB_MODE 1
 #endif
 
-#define VER "1.3.13"
+#define VER "1.3.14"
 #define SW_WIFI 6
 
 //Фиксированный идентификатор читателя для Spoolman POST /api/v1/tag/scan
@@ -158,6 +158,7 @@ extern String conflictUID;
 extern int conflictSpool;
 extern unsigned long writeStart;  //millis() начала ожидания метки
 extern unsigned long lastSpoolmanFail;
+extern unsigned long lastSpoolmanHealthFail;  //v1.3.14: свой бэкофф health-проба, не делит lastSpoolmanFail с 404 катушки
 extern unsigned long lastMoonrakerFail;
 extern bool prevSpoolmanOk;   //предыдущее состояние Spoolman (для лога изменений)
 extern bool prevMoonrakerOk;  //предыдущее состояние Moonraker (для лога изменений)
@@ -185,6 +186,7 @@ void set_led_color(uint32_t color);
 void errorServer(String error);
 void resetMFRC();
 void statusServer();
+void checkSpoolmanHealth();  //v1.3.14: LED_SP = доступность Spoolman (/api/v1/health), не активная катушка
 void curent_filament_name(int ID);
 bool getIDSpool(int ID);
 void SetSpool(int SetID);
